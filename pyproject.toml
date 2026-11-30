@@ -18,6 +18,7 @@ dependencies = [
     "gpiozero",
     "inky",
     "pycryptodome",
+    "python-prctl",
     "pydrive2",
     "python-dateutil",
     "requests",

@@ -8,7 +8,6 @@ import threading
 import logging
 
 from time import sleep
-from distutils.dir_util import copy_tree
 
 mounts = list()
 
@@ -160,7 +159,7 @@ class MemoryFS:
             if self.rsync:
                 os.system(f"rsync -aXv --inplace --no-whole-file --delete-after {source}/ {dest}/ >/dev/null 2>&1")
             else:
-                copy_tree(source, dest, preserve_symlinks=True)
+                shutil.copytree(source, dest, symlinks=True, dirs_exist_ok=True)
             os.system("sync")
             return True
         return False
