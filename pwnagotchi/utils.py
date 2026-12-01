@@ -519,8 +519,10 @@ def secs_to_hhmmss(secs):
 
 
 def total_unique_handshakes(path):
-    expr = os.path.join(path, "*.pcapng")
-    return len(glob.glob(expr))
+    return sum(
+        len(glob.glob(os.path.join(path, pattern)))
+        for pattern in ("*.pcap", "*.pcapng")
+    )
 
 
 def iface_channels(ifname):
