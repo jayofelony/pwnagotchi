@@ -57,43 +57,46 @@ def setup_mounts(config):
     for name, options in fs_cfg['mounts'].items():
         if not options['enabled']:
             continue
-        logging.debug("[FS] Trying to setup mount %s (%s)", name, options['mount'])
-        size,unit = re.match(r"(\d+)([a-zA-Z]+)", options['size']).groups()
-        target = os.path.join('/run/pwnagotchi/disk/', os.path.basename(options['mount'].rstrip('/')))
+        try:
+            logging.debug("[FS] Trying to setup mount %s (%s)", name, options['mount'])
+            size, unit = re.match(r"(\d+)([a-zA-Z]+)", options['size']).groups()
+            target = os.path.join('/run/pwnagotchi/disk/', os.path.basename(options['mount'].rstrip('/')))
 
-        is_mounted = is_mountpoint(target)
-        logging.debug("[FS] %s is %s mounted", options['mount'],
-                      "already" if is_mounted else "not yet")
+            is_mounted = is_mountpoint(target)
+            logging.debug("[FS] %s is %s mounted", options['mount'],
+                          "already" if is_mounted else "not yet")
 
-        m = MemoryFS(
-            options['mount'],
-            target,
-            size=options['size'],
-            zram=options['zram'],
-            zram_disk_size=f"{int(size)*2}{unit}",
-            rsync=options['rsync'])
+            m = MemoryFS(
+                options['mount'],
+                target,
+                size=options['size'],
+                zram=options['zram'],
+                zram_disk_size=f"{int(size)*2}{unit}",
+                rsync=options['rsync'],
+                setup_zram=not is_mounted)
 
-        if not is_mounted:
-            if not m.mount():
-                logging.debug(f"Error while mounting {m.mountpoint}")
-                continue
+            if not is_mounted:
+                if not m.mount():
+                    logging.warning("[FS] Error while mounting %s", m.mountpoint)
+                    continue
 
-            if not m.sync(to_ram=True):
-                logging.debug(f"Error while syncing to {m.mountpoint}")
-                m.umount()
-                continue
+                if not m.sync(to_ram=True):
+                    logging.warning("[FS] Error while syncing to %s", m.mountpoint)
+                    m.umount()
+                    continue
 
-        interval = int(options['sync'])
-        if interval:
-            logging.debug("[FS] Starting thread to sync %s (interval: %d)",
-                        options['mount'], interval)
-            threading.Thread(target=m.daemonize, args=(interval,),name="File Sys", daemon=True).start()
-            #_thread.start_new_thread(m.daemonize, (interval,))
-        else:
-            logging.debug("[FS] Not syncing %s, because interval is 0",
-            options['mount'])
+            interval = int(options['sync'])
+            if interval:
+                logging.debug("[FS] Starting thread to sync %s (interval: %d)",
+                              options['mount'], interval)
+                threading.Thread(target=m.daemonize, args=(interval,), name="File Sys", daemon=True).start()
+            else:
+                logging.debug("[FS] Not syncing %s, because interval is 0",
+                              options['mount'])
 
-        mounts.append(m)
+            mounts.append(m)
+        except Exception as e:
+            logging.warning("[FS] Failed to setup mount %s (%s): %s", name, options.get('mount'), e)
 
 
 class MemoryFS:
@@ -113,7 +116,7 @@ class MemoryFS:
 
     def __init__(self, mount, disk, size="40M",
                  zram=True, zram_alg="lz4", zram_disk_size="100M",
-                 zram_fs_type="ext4", rsync=True):
+                 zram_fs_type="ext4", rsync=True, setup_zram=True):
         self.mountpoint = mount
         self.disk = disk
         self.size = size
@@ -122,17 +125,20 @@ class MemoryFS:
         self.zram_disk_size = zram_disk_size
         self.zram_fs_type = zram_fs_type
         self.zdev = None
-        self.rsync = True
-        self._setup()
+        self.rsync = rsync
+        self._setup(setup_zram=setup_zram)
 
 
-    def _setup(self):
-        if self.zram and MemoryFS.zram_install():
+    def _setup(self, setup_zram=True):
+        if self.zram and setup_zram and MemoryFS.zram_install():
             # setup zram
             self.zdev = MemoryFS.zram_dev()
-            open(f"/sys/block/zram{self.zdev}/comp_algorithm", "wt").write(self.zram_alg)
-            open(f"/sys/block/zram{self.zdev}/disksize", "wt").write(self.zram_disk_size)
-            open(f"/sys/block/zram{self.zdev}/mem_limit", "wt").write(self.size)
+            with open(f"/sys/block/zram{self.zdev}/comp_algorithm", "wt") as f:
+                f.write(self.zram_alg)
+            with open(f"/sys/block/zram{self.zdev}/disksize", "wt") as f:
+                f.write(self.zram_disk_size)
+            with open(f"/sys/block/zram{self.zdev}/mem_limit", "wt") as f:
+                f.write(self.size)
             logging.debug("[FS] Creating fs (type: %s)", self.zram_fs_type)
             subprocess.run(["mke2fs", "-t", self.zram_fs_type, f"/dev/zram{self.zdev}"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -150,7 +156,10 @@ class MemoryFS:
     def daemonize(self, interval=60):
         logging.debug("[FS] Daemonized...")
         while True:
-            self.sync()
+            try:
+                self.sync()
+            except Exception as e:
+                logging.warning("[FS] Background sync failed for %s: %s", self.mountpoint, e)
             sleep(interval)
 
 
@@ -158,11 +167,17 @@ class MemoryFS:
         source, dest = (self.disk, self.mountpoint) if to_ram else (self.mountpoint, self.disk)
         needed, actually_free = size_of(source), shutil.disk_usage(dest)[2]
         if actually_free >= needed:
-            logging.debug("[FS] Syncing %s -> %s", source,dest)
+            logging.debug("[FS] Syncing %s -> %s", source, dest)
             if self.rsync:
-                subprocess.run(["rsync", "-aXv", "--inplace", "--no-whole-file", "--delete-after",
-                               f"{source}/", f"{dest}/"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                cmd = ["rsync", "-aXv", "--inplace", "--no-whole-file"]
+                # Mirror deletions only when loading disk -> RAM; never wipe the persistent backup.
+                if to_ram:
+                    cmd.append("--delete-after")
+                cmd.extend([f"{source}/", f"{dest}/"])
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if res.returncode != 0:
+                    logging.warning("[FS] rsync failed (%s -> %s) with code %d", source, dest, res.returncode)
+                    return False
             else:
                 copy_tree(source, dest, preserve_symlinks=True)
             subprocess.run(["sync"])
