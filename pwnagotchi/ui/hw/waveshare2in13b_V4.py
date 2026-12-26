@@ -1,13 +1,18 @@
 import logging
+import time
 
 import pwnagotchi.ui.fonts as fonts
 from pwnagotchi.ui.hw.base import DisplayImpl
 from PIL import Image
 
+# Waveshare advises at least 180 s between refreshes of three-colour panels
+MIN_REFRESH_SECONDS = 180
+
 
 class Waveshare213bV4(DisplayImpl):
     def __init__(self, config):
         super(Waveshare213bV4, self).__init__(config, 'waveshare2in13b_v4')
+        self._last_refresh = None
 
     def layout(self):
         fonts.setup(10, 9, 10, 35, 25, 9)
@@ -35,15 +40,20 @@ class Waveshare213bV4(DisplayImpl):
         logging.info("initializing waveshare 2.13inb v2in13_V4 display")
         from pwnagotchi.ui.hw.libs.waveshare.epaper.v2in13b_v4.epd2in13b_V4 import EPD
         self._display = EPD()
-        self._display.init()
-        self._display.Clear()
+        self.clear()
 
-    def render(self, canvasBlack=None, canvasRed=None):
-        buffer = self._display.getbuffer
-        image = Image.new('1', (self._layout['height'], self._layout['width']))
-        imageBlack = image if canvasBlack is None else canvasBlack
-        imageRed = image if canvasRed is None else canvasRed
-        self._display.display(buffer(imageBlack), buffer(imageRed))
+    def render(self, canvas):
+        now = time.monotonic()
+        if self._last_refresh is not None and now - self._last_refresh < MIN_REFRESH_SECONDS:
+            return
+        # in the red layer 1 means "no red"; all zeros would paint the whole panel red
+        no_red = Image.new('1', canvas.size, 255)
+        self._display.init()
+        self._display.display(self._display.getbuffer(canvas), self._display.getbuffer(no_red))
+        self._display.sleep()
+        self._last_refresh = now
 
     def clear(self):
+        self._display.init()
         self._display.Clear()
+        self._display.sleep()
