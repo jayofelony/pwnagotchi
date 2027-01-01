@@ -15,7 +15,7 @@ class Waveshare3in52(DisplayImpl):
         self._layout['face'] = (0, 85)
         self._layout['name'] = (10, 30)
         self._layout['channel'] = (1, 4)
-        self._layout['aps'] = (45, 4)
+        self._layout['aps'] = (55, 4)
         self._layout['uptime'] = (250, 4)
         self._layout['line1'] = [0, 24, 360, 24]
         self._layout['line2'] = [0, 220, 360, 220]

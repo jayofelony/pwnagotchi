@@ -16,7 +16,7 @@ class Waveshare3in7(DisplayImpl):
         self._layout['name'] = (35,105)
         self._layout['channel'] = (0, 0)
         self._layout['aps'] = (75,0)
-        self._layout['uptime'] = (377,0)
+        self._layout['uptime'] = (352,0)
         self._layout['line1'] = [0, 25, 480, 25]
         self._layout['line2'] = [0, 255, 480, 255]
         self._layout['friend_face'] = (0, 146)

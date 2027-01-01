@@ -102,4 +102,8 @@ class LabeledValue(Widget):
         else:
             pos = self.xy
             drawer.text(pos, self.label, font=self.label_font, fill=self.color)
-            drawer.text((pos[0] + self.label_spacing + 5 * len(self.label), pos[1]), value, font=self.text_font, fill=self.color)
+            # the spacing is tuned for 10px labels: scale it up with larger fonts,
+            # or the value is drawn on top of the label (e.g. waveshare3in7)
+            scale = max(1, getattr(self.label_font, 'size', 10) / 10)
+            offset = round((self.label_spacing + 5 * len(self.label)) * scale)
+            drawer.text((pos[0] + offset, pos[1]), value, font=self.text_font, fill=self.color)
