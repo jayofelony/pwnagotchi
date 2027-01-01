@@ -331,14 +331,14 @@ are exonerated.
 
 **On air — the APs answered.** `tcpdump -i wlan0mon "wlan addr1 00:11:22:33:44:55"` while
 injecting 90 frames captured **535 frames, all of them Probe Responses** addressed to the
-fabricated MAC, from three distinct BSSIDs:
+fabricated MAC, from three distinct BSSIDs (addresses and SSID anonymised):
 
 ```
-14:31:26.535957 2437 MHz -81dBm BSSID:94:2a:6f:7a:b9:74 DA:00:11:22:33:44:55
-                SA:94:2a:6f:7a:b9:74 Probe Response (Jachtkamp18) CH: 6, PRIVACY
-  192  SA:9a:2a:6f:7a:b9:74
-  184  SA:94:2a:6f:7a:b9:74
-  159  SA:9e:2a:6f:7a:b9:74
+14:31:26.535957 2437 MHz -81dBm BSSID:02:00:00:00:00:01 DA:00:11:22:33:44:55
+                SA:02:00:00:00:00:01 Probe Response (example-ap) CH: 6, PRIVACY
+  192  SA:06:00:00:00:00:01
+  184  SA:02:00:00:00:00:01
+  159  SA:0a:00:00:00:00:01
 ```
 
 **Control:** 20 s on the same channel with no injection produced **1** such frame, and ioctl
