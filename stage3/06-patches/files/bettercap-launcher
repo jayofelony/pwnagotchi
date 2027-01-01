@@ -9,8 +9,60 @@ if is_crypted_mode; then
   done
 fi
 
-reload_brcm
-start_monitor_interface
+# Reload the driver only when the radio actually needs it.
+#
+# bettercap.service is Restart=always, and bettercap crashes are common, so an
+# unconditional reload_brcm here means every userspace crash costs a full
+# brcmfmac reattach and a rebuilt monitor interface on top of the 30s
+# RestartSec. That churn shows up in dmesg as a stream of firmware reattaches
+# and reads like firmware instability when the cause is in userspace.
+#
+# The escape hatch is kept for the two cases that need it:
+#   - the radio is not in a usable state right now, so reload before trying
+#   - we are in a crash loop, where skipping the reload would trade an
+#     expensive recovery for no recovery at all
+# The marker lives in /run, so it is empty on every boot and the first launch
+# after a reboot always takes the reload path.
+LAUNCH_MARKER=/run/bettercap-launcher.last
+CRASH_LOOP_SECS=300
+
+now_uptime="$(cut -d. -f1 /proc/uptime)"
+last_launch=0
+if [ -r "$LAUNCH_MARKER" ]; then
+  last_launch="$(cat "$LAUNCH_MARKER" 2>/dev/null)"
+  case "$last_launch" in ''|*[!0-9]*) last_launch=0 ;; esac
+fi
+echo "$now_uptime" > "$LAUNCH_MARKER" 2>/dev/null
+
+needs_reload=1
+if [ -e /sys/class/net/wlan0 ] && [ -e /sys/class/net/wlan0mon ] && is_interface_up wlan0mon; then
+  if [ "$last_launch" -gt 0 ] && [ "$((now_uptime - last_launch))" -lt "$CRASH_LOOP_SECS" ]; then
+    echo "bettercap-launcher: restarted within $((now_uptime - last_launch))s of the last start, reloading the driver anyway"
+  else
+    echo "bettercap-launcher: wlan0mon is up, skipping the driver reload"
+    needs_reload=0
+  fi
+fi
+
+if [ "$needs_reload" -eq 1 ]; then
+  reload_brcm
+fi
+
+# Only build the monitor interface when there is not already a usable one.
+#
+# start_monitor_interface deletes wlan0mon and re-creates it. Measured on a Pi
+# Zero 2 W: re-creating it right after bettercap released it fails with
+# "Operation not supported" (-95), which sends start_monitor_interface into its
+# reload_brcm fallback - costing exactly the driver reload the check above just
+# avoided. Skipping the unconditional reload is worthless while the interface
+# is torn down again a moment later, so a healthy wlan0mon is reused as is.
+#
+# After a reload_brcm above there is no wlan0mon, so this still builds one.
+if [ -e /sys/class/net/wlan0mon ] && is_interface_up wlan0mon; then
+  echo "bettercap-launcher: reusing the existing wlan0mon"
+else
+  start_monitor_interface
+fi
 
 if is_auto_mode_no_delete; then
   /usr/local/bin/bettercap -no-colors -caplet pwnagotchi-auto -iface wlan0mon

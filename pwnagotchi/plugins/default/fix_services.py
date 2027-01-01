@@ -70,9 +70,25 @@ class FixServices(plugins.Plugin):
         self.pattern2 = re.compile(r'wifi error while hopping to channel')
         self.pattern3 = re.compile(r'Firmware has halted or crashed')
         self.pattern4 = re.compile(r'error 400: could not find interface wlan0mon')
-        self.pattern5 = re.compile(r'fatal error: concurrent map iteration and map write')
-        self.pattern6 = re.compile(r'panic: runtime error')
         self.pattern7 = re.compile(r'ieee80211 phy0: _brcmf_set_multicast_list: Setting allmulti failed, -110')
+        # Replaces the old pattern5/pattern6 ('fatal error: concurrent map
+        # iteration and map write' / 'panic: runtime error'), which detected a
+        # bettercap crash by looking for its death rattle in the log. Two
+        # measured reasons that does not work:
+        #
+        #  - bettercap does not always print one. It was seen twice exiting
+        #    with status 2 and writing nothing at all, so there was no line to
+        #    match and pwnagotchi carried on against the replacement process.
+        #  - even when it does print, on_epoch only reads the last 10 lines of
+        #    bettercap.log, and during injection those are all "could not
+        #    inject WiFi packet: send: Resource temporarily unavailable" -
+        #    81% of that file on the test device. A panic scrolls out of the
+        #    window in well under a second, so the check is blind exactly when
+        #    the device is busy.
+        #
+        # The PID is the process identity, needs no cooperation from bettercap
+        # and cannot be drowned out by log volume.
+        self._last_bettercap_pid = None
         self.isReloadingMon = False
         self.connection = None
         self.LASTTRY = 0
@@ -168,24 +184,27 @@ class FixServices(plugins.Plugin):
         if not isinstance(message, str):
             return
         if re.search('wifi error while hopping to channel', message):
-            logging.debug("[Fix_Services]SYSLOG MATCH: %s" % message)
-            logging.debug("[Fix_Services]**** restarting wifi.recon")
-            try:
-                result = agent.run("wifi.recon off; wifi.recon on")
-                if result["success"]:
-                    logging.debug("[Fix_Services] wifi.recon flip: success!")
-                    if hasattr(agent, 'view'):
-                        display = agent.view()
-                        if display:
-                            display.update(force=True, new_data={"status": "Wifi recon flipped!", "face": faces.COOL})
-                    else:
-                        print("Wifi recon flipped")
-                else:
-                    logging.warning("[Fix_Services] wifi.recon flip: FAILED: %s" % repr(result))
-                    self._tryTurningItOffAndOnAgain(agent)
-            except Exception as err:
-                logging.error("[Fix_Services]SYSLOG wifi.recon flip fail: %s" % err)
-                self._tryTurningItOffAndOnAgain(agent)
+            # Observed only - deliberately no recovery action here.
+            #
+            # This used to run "wifi.recon off; wifi.recon on". That flip was
+            # never a recovery: "wifi.recon off" takes wlan0mon down, bettercap
+            # does not bring it back up, and the following "wifi.recon on" fails
+            # with "error while activating handle: Interface Not Up". Measured on
+            # a Pi Zero 2 W - after the flip, nothing in userspace could re-create
+            # the monitor vif (-95 from "iw phy ... interface add", including via
+            # monstart) while the firmware was provably healthy, so a benign
+            # transient was converted into a permanently dead radio. That is the
+            # "SYSLOG wifi.recon flip fail" loop from the field logs.
+            #
+            # The trigger is also close to extinct: 180 channel hops on nexmon
+            # 1654e185 produced zero of the -110 timeouts this pattern matches,
+            # against the ~3% rate measured previously.
+            #
+            # A genuine wedge is still recovered - on_epoch's kernel/bettercap
+            # log patterns call _tryTurningItOffAndOnAgain, which goes through
+            # monstop/monstart and so through reload_brcm. This handler stays
+            # only so the hop error remains visible if it ever returns.
+            logging.debug("[Fix_Services]SYSLOG MATCH (no action taken): %s" % message)
 
     def on_epoch(self, agent, epoch, epoch_data):
         if self.is_disabled:
@@ -205,6 +224,15 @@ class FixServices(plugins.Plugin):
         bettercap_last_lines = ''.join(
             list(TextIOWrapper(subprocess.Popen(['tail', '-n10', '/etc/pwnagotchi/log/bettercap.log'],
                                                 stdout=subprocess.PIPE).stdout))[-10:])
+        # Sample bettercap's identity every epoch, whether or not the cooldown
+        # below lets us act on it, so the stored PID never goes stale.
+        current_bettercap_pid = self._bettercap_pid()
+        bettercap_restarted = (self._last_bettercap_pid is not None
+                               and current_bettercap_pid is not None
+                               and current_bettercap_pid != self._last_bettercap_pid)
+        if current_bettercap_pid is not None:
+            self._last_bettercap_pid = current_bettercap_pid
+
         # don't check if we ran a reset recently
         logging.debug("[Fix_Services]**** epoch")
         if time.time() - self.LASTTRY > 180:
@@ -231,20 +259,13 @@ class FixServices(plugins.Plugin):
                     display.update(force=True)
                 logging.debug('[Fix_Services] Wifi channel stuck. Restarting recon.')
 
-                try:
-                    result = agent.run("wifi.recon off; wifi.recon on")
-                    if result["success"]:
-                        logging.debug("[Fix_Services] wifi.recon flip: success!")
-                        if display:
-                            display.update(force=True, new_data={"status": "Wifi recon flipped!",
-                                                                 "face": faces.COOL})
-                        else:
-                            print("Wifi recon flipped\nthat was easy!")
-                    else:
-                        logging.warning("[Fix_Services] wifi.recon flip: FAILED: %s" % repr(result))
-
-                except Exception as err:
-                    logging.error("[Fix_Services wifi.recon flip] %s" % repr(err))
+                # Was a "wifi.recon off; wifi.recon on" flip. That is not a
+                # recovery - "wifi.recon off" drops wlan0mon and bettercap never
+                # brings it back, so the flip leaves the radio dead (see
+                # on_bcap_sys_log for the measurement). Go through the same path
+                # pattern 3 uses instead: monstop/monstart, which reloads
+                # brcmfmac when the monitor vif cannot be re-created.
+                self._tryTurningItOffAndOnAgain(agent)
 
             # Look for pattern 3
             elif len(self.pattern3.findall(other_last_lines)) >= 1:
@@ -272,42 +293,40 @@ class FixServices(plugins.Plugin):
                 except Exception as err:
                     logging.error("[Fix_Services monstart]: %s" % repr(err))
 
-            # Look for pattern 5
-            elif len(self.pattern5.findall(bettercap_last_lines)) >= 1:
-                logging.debug("[Fix_Services] Bettercap has crashed!")
+            # bettercap was replaced by a different process since the last
+            # epoch, so it crashed and systemd restarted it (Restart=always).
+            #
+            # This has to be acted on even though the radio is fine: every
+            # bettercap setting pwnagotchi applies - wifi.interface, ap.ttl,
+            # sta.ttl, rssi.min, handshakes.file, skip-broken - plus whether
+            # recon is even running, lives in that process and is gone with it.
+            # agent.start() applies them exactly once, from cli.py, and the
+            # event poller silently reconnects its websocket to the new process
+            # without re-applying anything. Left alone, pwnagotchi keeps
+            # running against a bettercap on caplet defaults with recon off,
+            # looking healthy and seeing nothing.
+            elif bettercap_restarted:
+                logging.warning("[Fix_Services] bettercap restarted (pid -> %s), "
+                                "its session settings are gone; restarting pwnagotchi"
+                                % current_bettercap_pid)
                 if hasattr(agent, 'view'):
                     display.set('status', 'Restarting pwnagotchi!')
                     display.update(force=True)
-                # pwnagotchi.restart() below already restarts bettercap
+                # pwnagotchi.restart() already restarts bettercap
                 # (default restart_bettercap=True) - an explicit restart here
                 # too would be a second full driver reload for the same event
-                pwnagotchi.restart("AUTO")
-
-            # Look for pattern 6
-            elif len(self.pattern6.findall(bettercap_last_lines)) >= 1:
-                logging.debug("[Fix_Services] Bettercap has crashed!")
-                if hasattr(agent, 'view'):
-                    display.set('status', 'Restarting pwnagotchi!')
-                    display.update(force=True)
                 pwnagotchi.restart("AUTO")
 
             # Look for pattern 7
             elif len(self.pattern7.findall(other_other_last_lines)) >= 1:
                 logging.debug("[Fix_Services] Monitor mode failed!")
-                try:
-                    result = agent.run("wifi.recon off; wifi.recon on")
-                    if result["success"]:
-                        logging.debug("[Fix_Services] wifi.recon flip: success!")
-                        if display:
-                            display.update(force=True, new_data={"status": "Wifi recon flipped!",
-                                                                 "face": faces.COOL})
-                        else:
-                            print("Wifi recon flipped\nthat was easy!")
-                    else:
-                        logging.warning("[Fix_Services] wifi.recon flip: FAILED: %s" % repr(result))
-
-                except Exception as err:
-                    logging.error("[Fix_Services wifi.recon flip] %s" % repr(err))
+                # Was a "wifi.recon off; wifi.recon on" flip. That is not a
+                # recovery - "wifi.recon off" drops wlan0mon and bettercap never
+                # brings it back, so the flip leaves the radio dead (see
+                # on_bcap_sys_log for the measurement). Go through the same path
+                # pattern 3 uses instead: monstop/monstart, which reloads
+                # brcmfmac when the monitor vif cannot be re-created.
+                self._tryTurningItOffAndOnAgain(agent)
             else:
                 print("logs look good")
 
@@ -330,6 +349,22 @@ class FixServices(plugins.Plugin):
                 print("[%s] %s" % (level, message))
         except Exception as err:
             logging.error("[logPrintView] ERROR %s" % repr(err))
+
+    def _bettercap_pid(self):
+        """bettercap's current main PID as a string, or None if unknown.
+
+        None means "could not tell" (unit missing, systemctl failed, service
+        stopped) and is deliberately never treated as a restart - only a
+        change between two known PIDs is.
+        """
+        try:
+            out = subprocess.check_output(
+                ["systemctl", "show", "-p", "MainPID", "--value", "bettercap"],
+                stderr=subprocess.DEVNULL).decode("utf-8", "replace").strip()
+        except Exception as err:
+            logging.debug("[Fix_Services] could not read bettercap MainPID: %s" % repr(err))
+            return None
+        return out if out.isdigit() and out != "0" else None
 
     def _tryTurningItOffAndOnAgain(self, connection):
         if self.is_disabled:

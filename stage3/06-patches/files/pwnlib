@@ -100,19 +100,13 @@ reload_brcm() {
   return 1
 }
 
-# starts mon0
-start_monitor_interface() {
-  rfkill unblock all
-
-  # wlan0 can be missing entirely if brcmfmac never attached or wedged and
-  # nothing reloaded it yet - callers like fix_services.py's pattern-based
-  # recovery call this directly without going through stop_monitor_interface
-  # first, so reload_brcm (module reattach, or the SDIO-backplane-wedge
-  # reboot fallback) would otherwise never run for them.
-  if [ ! -e /sys/class/net/wlan0 ]; then
-    reload_brcm
-  fi
-
+# Creates wlan0mon on the phy behind wlan0 and brings it up.
+#
+# Split out of start_monitor_interface so the whole sequence can be retried
+# after a driver reload. Retrying any single step on its own is pointless:
+# they all depend on brcmfmac being in a sane state, so once it is not, the
+# only useful retry is the entire thing behind a reload.
+create_monitor_interface() {
   if ! ifconfig wlan0 up; then
     echo "start_monitor_interface: failed to bring up wlan0" >&2
     return 1
@@ -145,21 +139,56 @@ start_monitor_interface() {
     return 1
   fi
 
-ifconfig wlan0 down
-ifconfig wlan0mon up
+  ifconfig wlan0 down
+  ifconfig wlan0mon up
 
-local up_timeout=10
-while ! is_interface_up wlan0mon && [ "$up_timeout" -gt 0 ]; do
-  sleep 0.3
-  up_timeout=$((up_timeout - 1))
-done
-if ! is_interface_up wlan0mon; then
-  echo "start_monitor_interface: wlan0mon did not reach UP state" >&2
-  return 1
-fi
+  local up_timeout=10
+  while ! is_interface_up wlan0mon && [ "$up_timeout" -gt 0 ]; do
+    sleep 0.3
+    up_timeout=$((up_timeout - 1))
+  done
+  if ! is_interface_up wlan0mon; then
+    echo "start_monitor_interface: wlan0mon did not reach UP state" >&2
+    return 1
+  fi
 
-iw dev wlan0mon set power_save off
-return 0
+  iw dev wlan0mon set power_save off
+  return 0
+}
+
+# starts mon0
+start_monitor_interface() {
+  rfkill unblock all
+
+  # wlan0 can be missing entirely if brcmfmac never attached or wedged and
+  # nothing reloaded it yet - callers like fix_services.py's pattern-based
+  # recovery call this directly without going through stop_monitor_interface
+  # first, so reload_brcm (module reattach, or the SDIO-backplane-wedge
+  # reboot fallback) would otherwise never run for them.
+  if [ ! -e /sys/class/net/wlan0 ]; then
+    reload_brcm
+  fi
+
+  if create_monitor_interface; then
+    return 0
+  fi
+
+  # The check above only fires when wlan0 is *missing*, which is not the
+  # failure that actually happens. Measured on a Pi Zero 2 W: after bettercap
+  # ran "wifi.recon off", wlan0mon went down and could not be brought back -
+  # wlan0 was still present, so reload_brcm was skipped, and every attempt to
+  # re-create the monitor vif failed with "Operation not supported" (-95)
+  # while the firmware itself was provably healthy (ioctl 612 answering NEX1,
+  # 601 returning 0xDEADBEEF). start_monitor_interface returned 1 without ever
+  # reaching the reload, so fix_services' monstop/monstart recovery could not
+  # recover anything and the radio stayed dead until a manual modprobe cycle.
+  #
+  # reload_brcm is the escape hatch that already handles this - two modprobe
+  # attempts, then the backplane-wedge reboot with boot-loop protection. It
+  # just needs to be reachable from the failure that occurs in practice.
+  echo "start_monitor_interface: could not set up wlan0mon, reloading brcmfmac and retrying" >&2
+  reload_brcm
+  create_monitor_interface
 }
 
 # stops mon0

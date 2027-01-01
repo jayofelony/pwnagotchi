@@ -8,6 +8,12 @@ Type=simple
 LimitNOFILE=65535
 TasksMax=infinity
 ExecStart=/usr/bin/bettercap-launcher
+# bettercap has been seen exiting with status 2 and printing nothing at all,
+# which leaves no way to tell a panic from a clean-but-wrong exit. GOTRACEBACK
+# makes the Go runtime dump every goroutine's stack on a panic; it costs
+# nothing when there is no crash, and StandardError below puts the trace in
+# the same log everything else goes to.
+Environment=GOTRACEBACK=all
 StandardOutput=append:/etc/pwnagotchi/log/bettercap.log
 StandardError=append:/etc/pwnagotchi/log/bettercap.log
 Restart=always
