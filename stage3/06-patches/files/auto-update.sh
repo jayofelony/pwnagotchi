@@ -13,21 +13,38 @@
 # pip install alone would leave them at the old version.
 
 REPO_DIR="/opt/pwnagotchi"
-REPO_URL="https://github.com/jayofelony/pwnagotchi.git"
+# Source archive of a published release, not the git repo. Updates must come
+# from a release the maintainer actually cut, never from whatever happens to be
+# at a branch tip or a tag that has since been moved.
+ARCHIVE_BASE="https://github.com/jayofelony/pwnagotchi/archive/refs/tags"
 
 if ! wget -q --spider https://github.com; then
   echo "no internet access, skipping update check"
   exit 0
 fi
 
-# pwnagotchi ships pre-installed on the image, but the repo checkout used to
-# build it is deleted afterward (see stage3/04-install-pwnagotchi), so
-# $REPO_DIR/.git may not exist even on an up-to-date, fully installed system.
-# Check the installed version against the latest published GitHub release
-# (not the raw branch tip, which can already be bumped ahead of the last
-# actual release for in-progress work) and only clone/pull when an update
-# to that release is actually needed.
+# Check the installed version against the latest published GitHub release -
+# not the raw branch tip, which can already be bumped ahead of the last actual
+# release for in-progress work - and only download anything when an update to
+# that release is actually needed.
+# `pwnagotchi --version` imports the whole package, so it returns nothing when
+# the Python side is broken - which is exactly the case this updater exists to
+# rescue. Fall back to reading __version__ out of the installed file, which
+# needs no working interpreter beyond sed.
+#
+# Without that fallback an unimportable package leaves current_version empty,
+# the "already up to date" guard below is skipped, and the script re-downloads,
+# re-installs and reboots every hour forever even when the installed version is
+# already the newest release. Reinstalling once is the right remedy; doing it
+# hourly in a reboot loop is not.
 current_version=$(pwnagotchi --version 2>/dev/null)
+if [ -z "$current_version" ]; then
+  installed_version_file="$(ls -1 /opt/.pwn/lib/python*/site-packages/pwnagotchi/_version.py 2>/dev/null | head -n1)"
+  if [ -n "$installed_version_file" ]; then
+    current_version="$(sed -n "s/^__version__ *= *['\"]\([^'\"]*\)['\"].*/\1/p" "$installed_version_file")"
+    echo "pwnagotchi --version failed; using installed package version ($current_version)"
+  fi
+fi
 latest_tag=$(wget -qO- "https://api.github.com/repos/jayofelony/pwnagotchi/releases/latest" | sed -n 's/.*"tag_name": *"\(v[^"]*\)".*/\1/p')
 
 if [ -z "$latest_tag" ]; then
@@ -53,24 +70,79 @@ fi
 
 echo "updating pwnagotchi ($current_version -> $remote_version) ..."
 
-if [ -d "$REPO_DIR/.git" ]; then
-  cd "$REPO_DIR" || exit 1
-  git fetch --quiet --tags
-  git reset --quiet --hard "$latest_tag"
-else
-  git clone --quiet --branch "$latest_tag" "$REPO_URL" "$REPO_DIR"
-  cd "$REPO_DIR" || exit 1
+# Fetch the release source zip. This deliberately does not use git: a clone or
+# a "fetch + reset --hard <tag>" takes whatever that ref points at right now,
+# which is not necessarily the code that was reviewed and published as the
+# release, and a moved tag would be picked up silently. The zip under
+# /archive/refs/tags/<tag> is the artifact belonging to that release.
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+
+echo "downloading ${latest_tag} source archive ..."
+if ! wget -q -O "$workdir/src.zip" "$ARCHIVE_BASE/${latest_tag}.zip"; then
+  echo "failed to download ${latest_tag} source archive, skipping update"
+  exit 0
 fi
 
+if ! unzip -q "$workdir/src.zip" -d "$workdir/src"; then
+  echo "downloaded archive for ${latest_tag} is not a readable zip, skipping update"
+  exit 0
+fi
+
+# GitHub names the top-level directory after the repo and tag, so resolve it
+# rather than assuming a spelling.
+extracted="$(find "$workdir/src" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+if [ -z "$extracted" ]; then
+  echo "source archive for ${latest_tag} was empty, skipping update"
+  exit 0
+fi
+
+# Check the payload before touching the installed system. Everything below
+# either installs from this tree or copies system files out of it, and the
+# script reboots at the end, so an archive that is truncated or is actually an
+# error page must not get that far.
+extracted_version="$(sed -n "s/^__version__ *= *['\"]\([^'\"]*\)['\"].*/\1/p" \
+                     "$extracted/pwnagotchi/_version.py" 2>/dev/null)"
+if [ -z "$extracted_version" ] || [ ! -f "$extracted/stage3/06-patches/files/pwnlib" ]; then
+  echo "source archive for ${latest_tag} is incomplete, skipping update"
+  exit 0
+fi
+if [ "$extracted_version" != "$remote_version" ]; then
+  echo "archive for ${latest_tag} contains version $extracted_version, expected $remote_version - skipping update"
+  exit 0
+fi
+
+rm -rf "$REPO_DIR"
+mv "$extracted" "$REPO_DIR"
+cd "$REPO_DIR" || exit 1
+
 echo "installing updated pwnagotchi ..."
+# Without the venv, pip3 would be the system pip and would install pwnagotchi
+# into the wrong prefix while reporting success.
+if [ ! -f /opt/.pwn/bin/activate ]; then
+  echo "virtualenv /opt/.pwn is missing, refusing to install"
+  exit 1
+fi
+
 source /opt/.pwn/bin/activate
-pip3 install "$REPO_DIR" --no-cache-dir
+pip_status=0
+pip3 install "$REPO_DIR" --no-cache-dir || pip_status=$?
 deactivate
+
+# Stop here if the install failed. Everything past this point syncs system
+# files and reboots, so continuing would replace scripts and units with the
+# new release's versions while the package they belong to is not installed,
+# and then reboot into that mismatch. Leaving the old working install alone
+# and retrying on the next hourly run is the better failure mode.
+if [ "$pip_status" -ne 0 ]; then
+  echo "pip install of $remote_version failed (exit $pip_status), keeping the current installation"
+  exit 1
+fi
 
 # Sync the same non-Python system files the in-process updater whitelists
 # (see SYSTEM_FILES in pwnagotchi/plugins/default/auto-update.py) - a pip
 # install only reaches the venv, so scripts/units living outside it need to
-# be copied out of the freshly pulled repo separately.
+# be copied out of the unpacked release separately.
 SYSTEM_FILES_DIR="$REPO_DIR/stage3/06-patches/files"
 reload_units=0
 
@@ -122,7 +194,7 @@ fi
 systemctl enable brcmfmac-watchdog.service
 
 # pip install already copied the package into the venv and sync_file copied
-# out the system files it needs, so the clone itself is just clutter now.
+# out the system files it needs, so the unpacked source is just clutter now.
 rm -rf "$REPO_DIR"
 
 echo "pwnagotchi updated, rebooting ..."
