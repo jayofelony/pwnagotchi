@@ -3,7 +3,7 @@ This is the main source for all forks:
 - RPiZeroW (32bit) older versions work, no more new releases as it now more a legacy device
 - RPiZero2W, RPi3, RPi4, RPi5 (64bit)
 
-**For installation docs check out the [wiki](https://github.com/jayofelony/pwnagotchi/wiki)!**
+**See what it does on the [project page](https://pwnagotchi.xbitsnlgaming.com/), and check out the [wiki](https://github.com/jayofelony/pwnagotchi/wiki) for installation docs!**
 
 If you want to sponsor this project you can use GH Sponsor or cryptocurrency:
 
@@ -33,6 +33,7 @@ https://pwnagotchi.org
 
 | &nbsp;    | Official Links                                           |
 |-----------|----------------------------------------------------------|
+| Project page | [pwnagotchi.xbitsnlgaming.com](https://pwnagotchi.xbitsnlgaming.com/) |
 | Website   | [pwnagotchi.org](https://pwnagotchi.org/)                  |
 | Chat      | [discord](https://discord.gg/PGgnzFbz4M) |
 | Subreddit | [r/pwnagotchi](https://www.reddit.com/r/pwnagotchi/)     |
